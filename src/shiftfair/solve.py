@@ -18,16 +18,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import reduce
+from math import ceil, gcd
+from time import monotonic
 
 from ortools.sat.python import cp_model
 
 from shiftfair.check import Score, check, score
-from shiftfair.model import Assignment, Problem
+from shiftfair.model import Assignment, Problem, Willingness
 
 
 class Status(StrEnum):
     OPTIMAL = "optimal"          # a schedule, proven best under the objective
-    FEASIBLE = "feasible"        # a schedule; no objective yet, or the time limit came before a proof
+    FEASIBLE = "feasible"        # a schedule without a complete optimality proof
     INFEASIBLE = "infeasible"    # proven: no schedule satisfies the hard rules
     UNKNOWN = "unknown"          # the time limit came before either a schedule or a proof
 
@@ -44,6 +47,9 @@ class Result:
     wall_time: float             # seconds the solver ran
     conflicts: int
     branches: int
+
+    stage: str | None = None
+    bound: int | None = None
 
     @property
     def found(self) -> bool:
@@ -68,10 +74,13 @@ def build(problem: Problem) -> Model:
          for person in problem.people for shift_id in person.availability}
     model = Model(problem, cp, x)
     for shift in problem.shifts:
-        cp.add(sum(x[p.name, shift.id] for p in problem.available_for(shift.id)) == shift.needed)
+        available = problem.available_for(shift.id)
+        cp.add(sum(x[p.name, shift.id] for p in available) == shift.needed
+               if shift.needed <= len(available) else False)
     for person in problem.people:
-        cp.add(model.minutes(person.name) <= person.max_minutes)
         mine = [problem.shift(s) for s in person.availability]
+        if person.max_minutes < sum(s.duration for s in mine):
+            cp.add(model.minutes(person.name) <= person.max_minutes)
         for start in sorted({s.begins for s in mine}):
             in_progress = [x[person.name, s.id] for s in mine if s.begins <= start < s.ends]
             if len(in_progress) > 1:
@@ -79,30 +88,95 @@ def build(problem: Problem) -> Model:
     return model
 
 
-STATUSES = {cp_model.OPTIMAL: Status.FEASIBLE, cp_model.FEASIBLE: Status.FEASIBLE,
+STATUSES = {cp_model.OPTIMAL: Status.OPTIMAL, cp_model.FEASIBLE: Status.FEASIBLE,
             cp_model.INFEASIBLE: Status.INFEASIBLE, cp_model.UNKNOWN: Status.UNKNOWN}
 
 
-def solve(problem: Problem, *, time_limit: float = 10.0, workers: int = 8, seed: int = 0) -> Result:
-    """A schedule satisfying every hard rule, if one exists. `time_limit` is in seconds."""
+def solve(problem: Problem, *, time_limit: float = 10.0, workers: int = 8, seed: int = 0,
+          fairness_slack: int = 0) -> Result:
+    """Optimize fairness, then preference counts within slack in squared minutes."""
+    if fairness_slack < 0:
+        raise ValueError("fairness slack must be nonnegative")
+    start = monotonic()
+    if any(s.needed > len(problem.available_for(s.id)) for s in problem.shifts):
+        return Result(Status.INFEASIBLE, None, None, monotonic() - start, 0, 0)
     model = build(problem)
-    solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = time_limit
-    solver.parameters.num_workers = workers
-    solver.parameters.random_seed = seed
-    code = solver.solve(model.cp)
-    if code not in STATUSES:              # MODEL_INVALID: also a bug in how the model is built
-        raise SolverBug(f"CP-SAT returned {solver.status_name(code)}: {model.cp.validate()}")
-    status = STATUSES[code]
+    cp = model.cp
+    # A smaller unit makes the square domains tighter when shifts share a duration factor.
+    unit = reduce(gcd, (s.duration for s in problem.shifts), 0) or 1
+    scale = unit ** 2
+    squares = []
+    bounds = []
+    for person in problem.people:
+        bound = min(person.max_minutes, sum(problem.shift(s).duration for s in person.availability))
+        bound //= unit
+        minutes = cp.new_int_var(0, bound, "work units")
+        cp.add(unit * minutes == model.minutes(person.name))
+        square = cp.new_int_var(0, bound ** 2, "squared work units")
+        bounds.append(bound ** 2)
+        cp.add_multiplication_equality(square, [minutes, minutes])
+        squares.append(square)
+    fairness = sum(squares)
+    if problem.people:
+        count = len(problem.people)
+        share, extra = divmod(problem.needed_minutes // unit, count)
+        cp.add(fairness >= (count - extra) * share ** 2 + extra * (share + 1) ** 2)
+    preferred = sum(model.x[p.name, s] for p in problem.people for s, w in p.availability.items()
+                    if w == Willingness.PREFER)
+    avoided = sum(model.x[p.name, s] for p in problem.people for s, w in p.availability.items()
+                  if w == Willingness.AVOID)
+
     assignment = None
-    if status in (Status.OPTIMAL, Status.FEASIBLE):
-        chosen: dict[str, set[str]] = {s.id: set() for s in problem.shifts}
-        for (name, shift_id), var in model.x.items():
-            if solver.boolean_value(var):
-                chosen[shift_id].add(name)
-        assignment = {s: frozenset(names) for s, names in chosen.items()}
-        violations = check(problem, assignment)
-        if violations:
-            raise SolverBug("the solver's schedule breaks rules: " + "; ".join(map(str, violations)))
-    return Result(status, assignment, score(problem, assignment) if assignment is not None else None,
-                  solver.wall_time, solver.num_conflicts, solver.num_branches)
+    conflicts = branches = 0
+
+    def optimize(expression):
+        nonlocal assignment, conflicts, branches
+        cp.minimize(expression)
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = max(0, time_limit - (monotonic() - start))
+        solver.parameters.num_workers = workers
+        solver.parameters.random_seed = seed
+        code = solver.solve(cp)
+        if code not in STATUSES:
+            raise SolverBug(f"CP-SAT returned {solver.status_name(code)}: {cp.validate()}")
+        conflicts += solver.num_conflicts
+        branches += solver.num_branches
+        if code in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            chosen: dict[str, set[str]] = {s.id: set() for s in problem.shifts}
+            cp.clear_hints()
+            for (name, shift_id), var in model.x.items():
+                assigned = solver.boolean_value(var)
+                cp.add_hint(var, int(assigned))
+                if assigned:
+                    chosen[shift_id].add(name)
+            assignment = {s: frozenset(names) for s, names in chosen.items()}
+            if violations := check(problem, assignment):
+                raise SolverBug("the solver's schedule breaks rules: " + "; ".join(map(str, violations)))
+        return STATUSES[code], solver
+
+    def result(status, stage=None, bound=None):
+        return Result(status, assignment, score(problem, assignment) if assignment is not None else None,
+                      monotonic() - start, conflicts, branches, stage, bound)
+
+    status, solver = optimize(fairness)
+    if status == Status.FEASIBLE:
+        return result(status, "squared minutes", max(0, ceil(solver.best_objective_bound)) * scale)
+    if status != Status.OPTIMAL:
+        return result(status)
+    ceiling = min(sum(bounds), solver.value(fairness) + fairness_slack // scale)
+    cp.add(fairness <= ceiling)
+
+    # Minimize negative preferred assignments, then fix that count before minimizing avoids.
+    preference_stages = ((-preferred, "negative preferred assignments", lambda s: -s.prefer),
+                         (avoided, "avoided assignments", lambda s: s.avoid))
+    for objective, stage, value in preference_stages:
+        if isinstance(objective, int):
+            continue
+        cp.add(objective <= value(score(problem, assignment)))
+        status, solver = optimize(objective)
+        if status == Status.INFEASIBLE:
+            raise SolverBug("an optimization stage rejected the preceding valid schedule")
+        if status != Status.OPTIMAL:
+            return result(Status.FEASIBLE, stage, ceil(solver.best_objective_bound) if status == Status.FEASIBLE else None)
+        cp.add(objective == solver.value(objective))
+    return result(Status.OPTIMAL)
