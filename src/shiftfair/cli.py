@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from math import isfinite
 from pathlib import Path
 
 from shiftfair import __version__
@@ -40,6 +41,21 @@ def build_parser() -> argparse.ArgumentParser:
     solve.add_argument("--time-limit", type=float, default=10.0, metavar="SECONDS",
                        help="stop searching after this long (default 10)")
     solve.add_argument("--workers", type=int, default=8, metavar="N", help="solver threads (default 8)")
+    solve.add_argument("--html", type=Path, metavar="FILE", help="write a static HTML report")
+    solve.add_argument("--ics-dir", type=Path, metavar="DIR", help="write one calendar per volunteer")
+    solve.add_argument("--fairness-slack", type=int, default=0, help="allowed increase in squared minutes")
+
+    explain = commands.add_parser("explain", help="diagnose impossible staffing requirements")
+    tradeoff = commands.add_parser("tradeoff", help="compare preference outcomes at several fairness budgets")
+    for command in (explain, tradeoff):
+        command.add_argument("shifts", type=Path)
+        command.add_argument("availability", type=Path)
+        command.add_argument("--time-limit", type=float, default=10.0, metavar="SECONDS")
+    tradeoff.add_argument("--slack", type=int, nargs="+", default=[0, 3600, 14400, 57600],
+                          help="budgets in squared minutes (each solve has its own time limit)")
+    demo = commands.add_parser("demo", help="generate and run a synthetic club schedule")
+    demo.add_argument("directory", type=Path)
+    demo.add_argument("--impossible", action="store_true", help="demonstrate an infeasible schedule")
     return parser
 
 
@@ -94,26 +110,30 @@ def _print_issues(exc) -> None:
 
 
 def solve_command(args) -> int:
-    from shiftfair.report import schedule_lines, write_schedule
+    from shiftfair.report import schedule_lines, write_calendars, write_html, write_schedule
     from shiftfair.solve import SolverBug, Status, solve
 
-    if not args.time_limit > 0:
+    if not (isfinite(args.time_limit) and args.time_limit > 0):
         print("shiftfair: --time-limit must be a positive number of seconds", file=sys.stderr)
         return EXIT_USAGE
     if args.workers < 1:
         print("shiftfair: --workers must be 1 or more", file=sys.stderr)
         return EXIT_USAGE
+    if args.fairness_slack < 0:
+        print("shiftfair: --fairness-slack must be nonnegative", file=sys.stderr)
+        return EXIT_USAGE
     problem = _load(args)
     if problem is None:
         return EXIT_USAGE
     try:
-        result = solve(problem, time_limit=args.time_limit, workers=args.workers)
+        result = solve(problem, time_limit=args.time_limit, workers=args.workers, fairness_slack=args.fairness_slack)
     except SolverBug as exc:
         print(f"shiftfair: internal error, please report it: {exc}", file=sys.stderr)
         return EXIT_BUG
     took = f"{result.wall_time:.2f} s"
     if result.status == Status.INFEASIBLE:
         print(f"infeasible: no schedule can meet every rule (proven in {took})")
+        _show_explanation(problem, args.time_limit)
         return EXIT_INVALID
     if result.status == Status.UNKNOWN:
         print(f"unknown: no schedule found within {args.time_limit:g} s, and no proof that none exists; "
@@ -122,17 +142,89 @@ def solve_command(args) -> int:
     print(f"{result.status}: a schedule that breaks no rule (found in {took}; checked independently)")
     for line in schedule_lines(problem, result.assignment):
         print(line)
-    if args.out is not None:
+    print(f"score: {result.score.squared_minutes} squared minutes, "
+          f"{result.score.prefer} preferred, {result.score.avoid} avoided")
+    if result.stage:
+        print(f"unfinished objective: {result.stage}; lower bound: "
+              f"{result.bound if result.bound is not None else 'unavailable'}")
+    for path, write in ((args.out, write_schedule), (args.html, write_html), (args.ics_dir, write_calendars)):
+        if path is None:
+            continue
         try:
-            write_schedule(args.out, problem, result.assignment)
-        except OSError as exc:
-            print(f"shiftfair: can't write {args.out}: {exc.strerror or exc}", file=sys.stderr)
+            write(path, problem, result.assignment)
+        except (OSError, OverflowError) as exc:
+            print(f"shiftfair: can't write {path}: {exc}", file=sys.stderr)
             return EXIT_USAGE
-        print(f"wrote {args.out}")
+        print(f"wrote {path}")
     return EXIT_OK
 
 
-COMMANDS = {"check": check_command, "solve": solve_command}
+def _show_explanation(problem, time_limit):
+    from shiftfair.explain import explain
+    from shiftfair.solve import Status
+
+    result = explain(problem, time_limit=time_limit)
+    if result.reasons:
+        if len(result.reasons) > 1:
+            print("Minimal conflict:" if result.minimal else "Conflict (minimality not proven):")
+        for reason in result.reasons:
+            print(f"  {reason}")
+    elif result.status == Status.UNKNOWN:
+        print("unknown: the explanation time limit expired")
+    else:
+        print("feasible: every hard rule can be met")
+    return EXIT_OK if result.status == Status.FEASIBLE else EXIT_INVALID
+
+
+def explain_command(args):
+    if not (isfinite(args.time_limit) and args.time_limit > 0):
+        print("shiftfair: --time-limit must be positive and finite", file=sys.stderr)
+        return EXIT_USAGE
+    problem = _load(args)
+    return EXIT_USAGE if problem is None else _show_explanation(problem, args.time_limit)
+
+
+def tradeoff_command(args):
+    from shiftfair.solve import Status, solve
+
+    if not (isfinite(args.time_limit) and args.time_limit > 0) or min(args.slack) < 0:
+        print("shiftfair: use a positive finite time limit and nonnegative budgets", file=sys.stderr)
+        return EXIT_USAGE
+    problem = _load(args)
+    if problem is None:
+        return EXIT_USAGE
+    print("budget (min²)  score (min²)  std dev (h)  prefer  avoid  status")
+    for slack in sorted(set(args.slack)):
+        result = solve(problem, time_limit=args.time_limit, fairness_slack=slack)
+        if not result.found:
+            print(f"{slack:13}  {result.status}")
+            return EXIT_INVALID
+        count = len(problem.people)
+        variance = max(0, result.score.squared_minutes / count - (problem.needed_minutes / count) ** 2)
+        print(f"{slack:13}  {result.score.squared_minutes:12}  {variance ** 0.5 / 60:11.2f}  "
+              f"{result.score.prefer:6}  {result.score.avoid:5}  {result.status}")
+        if result.status == Status.FEASIBLE:
+            print(f"  Search ended before proving the {result.stage} objective.")
+    return EXIT_OK
+
+
+def demo_command(args):
+    from shiftfair.demo import write_demo
+
+    directory = args.directory
+    try:
+        args.shifts, args.availability = write_demo(directory, impossible=args.impossible)
+    except OSError as exc:
+        print(f"shiftfair: can't generate demo: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    print(f"Synthetic demo inputs in {directory}")
+    args.time_limit, args.workers, args.fairness_slack = 10.0, 8, 0
+    args.out, args.html, args.ics_dir = directory / "schedule.csv", directory / "report.html", directory / "calendars"
+    return solve_command(args)
+
+
+COMMANDS = {"check": check_command, "solve": solve_command, "explain": explain_command,
+            "tradeoff": tradeoff_command, "demo": demo_command}
 
 
 def main(argv: list[str] | None = None) -> int:

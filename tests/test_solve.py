@@ -13,7 +13,7 @@ def test_a_simple_problem_gets_a_valid_schedule():
     p = problem([shift("am", "09:00", "12:00", needed=2), shift("pm", "12:00", "15:00")],
                 [person("Ana", 6, am="yes", pm="yes"), person("Ben", 3, am="yes"), person("Cy", 3, pm="avoid")])
     result = solve(p)
-    assert result.status == Status.FEASIBLE and result.found
+    assert result.status == Status.OPTIMAL and result.found
     assert check(p, result.assignment) == [] and result.score == score(p, result.assignment)
     assert result.assignment["am"] == {"Ana", "Ben"}            # the only way to staff am
 
@@ -32,7 +32,7 @@ def test_overlapping_shifts_are_never_both_given_to_one_person():
     p = problem([shift("a", "09:00", "12:00"), shift("b", "11:59", "15:00")], [person("Ana", a="yes", b="yes")])
     assert solve(p).status == Status.INFEASIBLE
     p = problem([shift("a", "09:00", "12:00"), shift("b", "12:00", "15:00")], [person("Ana", a="yes", b="yes")])
-    assert solve(p).status == Status.FEASIBLE                    # back to back is fine
+    assert solve(p).status == Status.OPTIMAL                     # back to back is fine
 
 
 def test_an_overnight_shift_overlaps_the_next_mornings_early_shift():
@@ -74,9 +74,12 @@ def test_running_out_of_time_is_unknown_not_infeasible():
 def test_the_solver_agrees_with_brute_force(p):
     valid = valid_schedules(p)
     result = solve(p, workers=1)
-    assert result.status == (Status.FEASIBLE if valid else Status.INFEASIBLE)
+    assert result.status == (Status.OPTIMAL if valid else Status.INFEASIBLE)
     if valid:
         assert check(p, result.assignment) == [] and result.assignment in valid
+        assert (result.score.squared_minutes, -result.score.prefer, result.score.avoid) == min(
+            (item.squared_minutes, -item.prefer, item.avoid) for item in (score(p, a) for a in valid)
+        )
 
 
 def test_a_schedule_found_before_the_time_limit_without_a_proof_is_still_used(monkeypatch):
