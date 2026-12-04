@@ -20,11 +20,11 @@ An organizer with a list of shifts and a form export of who can do what. ShiftFa
    double-booking. An independent checker re-verifies every schedule the solver returns.
 2. **The fairest such schedule,** with a precise meaning of "fair" (below). "Optimal" is printed only
    when the solver has proven it.
-3. **When no schedule exists, the reason:** a smallest set of requirements that can't all hold
+3. **When no schedule exists, the reason:** an irreducible set of requirements that can't all hold
    together, in plain words ("Saturday 09:00–12:00 needs 3 people, but only Ana and Ben are
    available").
-4. **The trade-off between fairness and preferences,** measured: how many "prefer" wishes each extra
-   hour of imbalance buys.
+4. **The trade-off between fairness and preferences,** measured: how preferred and avoided assignments change as
+   the allowed imbalance increases.
 
 ## Inputs
 
@@ -37,8 +37,7 @@ Two CSV files, the shape a spreadsheet or form export already has.
 | sat-am | 2026-12-05 | 09:00 | 12:00 | 3 |
 | sat-late | 2026-12-05 | 22:00 | 01:00 | 2 |
 
-- Times are local wall-clock `HH:MM`. An end at or before the start means the next day, so
-  overnight shifts work.
+- Times are local wall-clock `HH:MM`. An end before the start means the next day. Equal start and end times are invalid.
 - There are no time zones: a club schedule is local. Daylight-saving transitions inside a shift are
   a documented limitation: durations are computed on the wall clock.
 
@@ -96,7 +95,8 @@ The `--fairness-slack` option and the trade-off table expose the choice instead 
   These name the problem directly.
 - **Otherwise, a minimal conflict:**
   - Each requirement group becomes switchable by an assumption literal: one shift's staffing, one
-    person's hour limit, one person's availability.
+    person's hour limit, one person's availability,
+    or one overlapping pair for a person.
   - CP-SAT returns a subset of assumptions that is sufficient for infeasibility (a "core"). It isn't
     always minimal.
   - A deletion filter then drops each element in turn and keeps it out if the rest is still
@@ -154,7 +154,7 @@ nothing a club needs.
 ## Security and privacy
 
 - Local files only; no network, no accounts.
-- The HTML report escapes every value and allows no scripts.
+- The HTML report escapes every user-provided value and allows no scripts.
 - Names are personal data: the demo uses invented names, and the README says not to commit real
   availability files.
 

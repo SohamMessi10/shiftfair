@@ -2,11 +2,17 @@
 
 ## Status
 
-**Milestone 2 of 6 complete: a valid schedule from CP-SAT.** Next: milestone 3, the fairest
-schedule, then preferences, with optimality claimed only when proven. The plan is in
-[`docs/design.md`](docs/design.md).
+**Milestones 0–6 complete in the source tree.** See the usage and verification commands in the
+[README](README.md).
 
 ## Milestones
+
+### Milestones 3–6: fairness, conflict explanations, exports, and release
+
+- Staged fairness and preference optimization, with separately reported proofs and bounds.
+- Shortage checks and irreducible conflict explanations via CP-SAT assumptions.
+- Static HTML, per-volunteer calendars, and reproducible feasible and infeasible demos.
+- Benchmark runner, measured results, and the v1.0.0 package version.
 
 ### Milestone 2: a valid schedule
 
