@@ -91,7 +91,7 @@ def test_solve_prints_and_writes_a_schedule_that_check_accepts(tmp_path, capsys)
     out = tmp_path / "schedule.csv"
     assert main(["solve", *inputs(tmp_path), "--out", str(out)]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0].startswith("feasible: a schedule that breaks no rule (found in ")
+    assert lines[0].startswith("optimal: a schedule that breaks no rule (found in ")
     assert lines[0].endswith(" s; checked independently)")
     assert lines[1] == "Sat 2026-12-05" and lines[4] == "Sun 2026-12-06" and lines[-1] == f"wrote {out}"
     assert main(["check", *inputs(tmp_path), str(out)]) == 0
